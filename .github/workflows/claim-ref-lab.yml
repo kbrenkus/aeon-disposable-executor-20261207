@@ -1,0 +1,153 @@
+name: Disposable GitHub ref claim experiment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  claim-controls:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Exercise only the two designated synthetic tags
+        shell: bash
+        env:
+          LAB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          python - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          import re
+          import threading
+          import urllib.error
+          import urllib.request
+
+          OWNER_ID = 260541996  # O must replace with the independently verified numeric ID.
+          BASE_SHA = "b93c17105c29dbff05146279129cd74d0716cc57"
+          REPO = "/repos/kbrenkus/aeon-disposable-executor-20261207"
+          CONTROL = "refs/tags/authority-lab-control-20261207"
+          CLAIM = "refs/tags/authority-lab-claim-20261207"
+          token = os.environ.get("LAB_TOKEN", "")
+          head = os.environ.get("GITHUB_SHA", "")
+          if (os.environ.get("GITHUB_REPOSITORY") != "kbrenkus/aeon-disposable-executor-20261207"
+                  or os.environ.get("GITHUB_REPOSITORY_ID") != "1486489794"
+                  or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                  or os.environ.get("GITHUB_REF") != "refs/heads/main"
+                  or os.environ.get("GITHUB_REF_TYPE") != "branch"
+                  or os.environ.get("GITHUB_ACTOR") != "kbrenkus"
+                  or os.environ.get("TRIGGERING_ACTOR") != "kbrenkus"
+                  or os.environ.get("GITHUB_ACTOR_ID") != str(OWNER_ID)
+                  or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
+                  or not re.fullmatch(r"[0-9a-f]{40}", head)
+                  or not re.fullmatch(r"[0-9a-f]{40}", BASE_SHA)
+                  or head == BASE_SHA or not token):
+              raise SystemExit("STOP: context or immutable preconditions not configured")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def api(method, path, body=None):
+              request = urllib.request.Request(
+                  "https://api.github.com" + REPO + path,
+                  data=None if body is None else json.dumps(body).encode(),
+                  method=method,
+                  headers={"Authorization": "Bearer " + token,
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json",
+                           "X-GitHub-Api-Version": "2022-11-28"})
+              try:
+                  with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+                      status, raw = response.status, response.read(1048577)
+              except urllib.error.HTTPError as error:
+                  status, raw = error.code, error.read(1048577)
+              except (OSError, TimeoutError, urllib.error.URLError):
+                  raise RuntimeError("request outcome unknown; never retry") from None
+              if len(raw) > 1048576 or status >= 500:
+                  raise RuntimeError("request outcome unknown; never retry")
+              try:
+                  data = json.loads(raw) if raw else {}
+              except ValueError:
+                  raise RuntimeError("unparseable response; never retry") from None
+              if not isinstance(data, dict):
+                  raise RuntimeError("unexpected response; never retry")
+              return status, data
+
+          def need(condition):
+              if not condition:
+                  raise RuntimeError("unexpected outcome; stop without retry")
+
+          def ref_path(ref):
+              need(ref in (CONTROL, CLAIM))
+              return "/git/ref/" + ref.removeprefix("refs/")
+
+          def write_path(ref):
+              need(ref in (CONTROL, CLAIM))
+              return "/git/refs/" + ref.removeprefix("refs/")
+
+          def read(ref, status, sha=None):
+              code, data = api("GET", ref_path(ref))
+              need(code == status)
+              if sha is not None:
+                  need(data.get("ref") == ref and data.get("object", {}).get("sha") == sha)
+
+          def rejection(label, code, data):
+              need(code in (403, 409, 422))
+              message = str(data.get("message", "")).replace(token, "[redacted]")[:300]
+              details = json.dumps(data.get("errors", []), ensure_ascii=True).replace(token, "[redacted]")[:600]
+              print(json.dumps({"control": label, "status": code, "message": message,
+                                "errors": details}))
+
+          try:
+              code, repo = api("GET", "")
+              need(code == 200 and repo.get("id") == 1486489794 and repo.get("private") is False
+                   and repo.get("default_branch") == "main" and repo.get("owner", {}).get("id") == OWNER_ID)
+              code, main = api("GET", "/git/ref/heads/main")
+              need(code == 200 and main.get("object", {}).get("sha") == head)
+              for sha in (BASE_SHA, head):
+                  code, commit = api("GET", "/git/commits/" + sha)
+                  need(code == 200 and commit.get("sha") == sha)
+              read(CONTROL, 404)
+              read(CLAIM, 404)
+
+              code, _ = api("POST", "/git/refs", {"ref": CONTROL, "sha": BASE_SHA})
+              need(code == 201)
+              read(CONTROL, 200, BASE_SHA)
+              code, _ = api("PATCH", write_path(CONTROL), {"sha": head, "force": True})
+              need(code == 200)
+              read(CONTROL, 200, head)
+              code, _ = api("DELETE", write_path(CONTROL))
+              need(code == 204)
+              read(CONTROL, 404)
+              print(json.dumps({"control": "unprotected-create-force-update-delete", "observed": True}))
+
+              barrier = threading.Barrier(2)
+              def contend():
+                  barrier.wait(timeout=10)
+                  return api("POST", "/git/refs", {"ref": CLAIM, "sha": BASE_SHA})
+              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                  futures = [pool.submit(contend) for _ in range(2)]
+                  outcomes = [future.result() for future in futures]
+              statuses = sorted(code for code, _ in outcomes)
+              need(statuses in ([201, 409], [201, 422]))
+              read(CLAIM, 200, BASE_SHA)
+              loser = next((code, data) for code, data in outcomes if code != 201)
+              rejection("same-ref-loser", *loser)
+              print(json.dumps({"control": "two-create-responses", "statuses": statuses}))
+
+              code, data = api("PATCH", write_path(CLAIM), {"sha": head, "force": True})
+              rejection("protected-force-update", code, data)
+              read(CLAIM, 200, BASE_SHA)
+              code, data = api("DELETE", write_path(CLAIM))
+              rejection("protected-delete", code, data)
+              read(CLAIM, 200, BASE_SHA)
+              print(json.dumps({"control": "final-claim-readback", "sha": BASE_SHA}))
+          except Exception:
+              print("STOP: unexpected or unknown outcome; never retry.", flush=True)
+              raise SystemExit(1) from None
+          PY
